@@ -1,0 +1,49 @@
+#!/usr/bin/env perl
+#
+# tmux-logger-filter — Strips ANSI escape sequences from stdin and appends to a file
+#
+# Usage: tmux-logger-filter <logfile>
+#
+# Designed to be used with tmux pipe-pane:
+#   tmux pipe-pane -o 'tmux-logger-filter /path/to/logfile'
+
+use strict;
+use warnings;
+
+my $logfile = $ARGV[0] or die "Usage: tmux-logger-filter <logfile>\n";
+
+open(my $fh, '>>', $logfile) or die "Cannot open $logfile: $!\n";
+$fh->autoflush(1);
+
+$| = 1;
+
+while (<STDIN>) {
+    # Strip CSI sequences: ESC [ (params) final_byte
+    # Params can include digits, semicolons, question marks, and other intermediates
+    s/\e\[[0-9;?]*[a-zA-Z]//g;
+    # Strip CSI sequences that end with special chars (e.g., ESC [ ... ~)
+    s/\e\[[0-9;?]*[~^@]//g;
+    # Strip OSC sequences: ESC ] ... BEL or ESC ] ... ST(ESC \)
+    s/\e\][^\007]*\007//g;
+    s/\e\][^\033]*\e\\//g;
+    # Strip DCS/PM/APC sequences: ESC P/^/_ ... ST
+    s/\e[P^_][^\033]*\e\\//g;
+    # Strip two-character escape sequences (ESC followed by single char)
+    s/\e[\(\)][A-Z0-9]//g;
+    s/\e[=>NOMDEHc78]//g;
+    # Strip any remaining lone ESC + char
+    s/\e[^\[\]0-9]//g;
+    # Strip carriage returns
+    s/\r//g;
+
+    # Collapse long runs of spaces (from terminal padding) to a single space
+    # This handles the wide prompt lines tmux produces
+    s/ {10,}/ /g;
+
+    # Skip lines that are only whitespace
+    next if /^\s*$/;
+
+    print $fh $_;
+}
+
+close($fh);

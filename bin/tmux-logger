@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+#
+# tmux-logger — Live-stream tmux session output to a log file
+#
+# Usage:
+#   tmux-logger start [session] [--raw]   Start logging a session
+#   tmux-logger stop  [session]            Stop logging a session
+#   tmux-logger view  [session]            Tail the log file (tail -f)
+#   tmux-logger status                     Show which sessions are being logged
+#   tmux-logger list                       List all log files
+#
+# Log files are stored in ~/.tmux-logs/<session-name>.log
+# Works regardless of who is driving the session — attaches at the server level.
+
+set -euo pipefail
+
+LOG_DIR="$HOME/.tmux-logs"
+STATE_DIR="$LOG_DIR/.state"
+
+# ─── Helpers ────────────────────────────────────────────────────────────────
+
+usage() {
+  cat <<'EOF'
+tmux-logger — Live-stream tmux session output to a log file
+
+Usage:
+  tmux-logger start [session] [--raw]   Start logging (--raw keeps ANSI codes)
+  tmux-logger stop  [session]           Stop logging
+  tmux-logger view  [session]           Tail the log file
+  tmux-logger status                    Show active loggers
+  tmux-logger list                      List all log files
+
+If [session] is omitted and you're inside tmux, the current session is used.
+Log files are stored in ~/.tmux-logs/<session-name>.log
+EOF
+  exit 0
+}
+
+die() {
+  echo "tmux-logger: error: $*" >&2
+  exit 1
+}
+
+info() {
+  echo "tmux-logger: $*"
+}
+
+# Ensure tmux is installed
+command -v tmux &>/dev/null || die "tmux is not installed"
+
+# Ensure log and state directories exist
+mkdir -p "$LOG_DIR" "$STATE_DIR"
+
+# Resolve session name: use argument, or auto-detect from $TMUX
+resolve_session() {
+  local session="${1:-}"
+  if [[ -n "$session" ]]; then
+    # Verify session exists
+    tmux has-session -t "$session" 2>/dev/null || die "session '$session' does not exist"
+    echo "$session"
+  elif [[ -n "${TMUX:-}" ]]; then
+    tmux display-message -p '#S'
+  else
+    die "no session specified and not inside tmux. Usage: tmux-logger start <session>"
+  fi
+}
+
+# Get the log file path for a session
+log_file() {
+  echo "$LOG_DIR/${1}.log"
+}
+
+# Get the state file path for a session (tracks that logging is active)
+state_file() {
+  echo "$STATE_DIR/${1}.active"
+}
+
+# Resolve path to the filter script (lives alongside this script)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+FILTER_CMD="$SCRIPT_DIR/tmux-logger-filter"
+
+# Build the pipe-pane command. If --raw is NOT set, strip ANSI escape codes.
+pipe_cmd() {
+  local logfile="$1"
+  local raw="${2:-false}"
+
+  if [[ "$raw" == "true" ]]; then
+    # Raw mode: keep ANSI codes, just append to file
+    echo "cat >> \"$logfile\""
+  else
+    # Clean mode: pipe through the perl filter to strip ANSI escape sequences
+    if [[ -x "$FILTER_CMD" ]]; then
+      echo "$FILTER_CMD \"$logfile\""
+    else
+      die "filter script not found at $FILTER_CMD. Reinstall tmux-logger."
+    fi
+  fi
+}
+
+# List all panes in a session as "session:window.pane" targets
+list_panes() {
+  tmux list-panes -s -t "$1" -F '#{session_name}:#{window_index}.#{pane_index}'
+}
+
+# ─── Commands ───────────────────────────────────────────────────────────────
+
+cmd_start() {
+  local raw=false
+  local session_arg=""
+
+  # Parse arguments
+  for arg in "$@"; do
+    case "$arg" in
+      --raw) raw=true ;;
+      -*) die "unknown flag: $arg" ;;
+      *) session_arg="$arg" ;;
+    esac
+  done
+
+  local session
+  session=$(resolve_session "$session_arg")
+  local logfile
+  logfile=$(log_file "$session")
+  local statefile
+  statefile=$(state_file "$session")
+
+  # Check if already logging
+  if [[ -f "$statefile" ]]; then
+    info "session '$session' is already being logged. Use 'tmux-logger stop $session' first."
+    return 0
+  fi
+
+  # Write a header to the log file
+  {
+    echo ""
+    echo "════════════════════════════════════════════════════════════════"
+    echo "  tmux-logger: session '$session' — started $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "════════════════════════════════════════════════════════════════"
+    echo ""
+  } >> "$logfile"
+
+  # Attach pipe-pane to every existing pane in the session
+  local pane_count=0
+  local cmd
+  cmd=$(pipe_cmd "$logfile" "$raw")
+
+  while IFS= read -r pane_target; do
+    tmux pipe-pane -t "$pane_target" -o "$cmd"
+    pane_count=$((pane_count + 1))
+  done < <(list_panes "$session")
+
+  # Set up tmux hooks so newly created panes also get logged automatically
+  # Hook: after a new pane is created (split-window)
+  tmux set-hook -t "$session" after-split-window \
+    "run-shell 'tmux pipe-pane -t \"#{session_name}:#{window_index}.#{pane_index}\" -o \"$cmd\"'"
+
+  # Hook: after a new window is created
+  tmux set-hook -t "$session" after-new-window \
+    "run-shell 'tmux pipe-pane -t \"#{session_name}:#{window_index}.#{pane_index}\" -o \"$cmd\"'"
+
+  # Record state
+  echo "$raw" > "$statefile"
+
+  info "logging started for session '$session' ($pane_count pane(s))"
+  info "log file: $logfile"
+  info "new panes/windows will be auto-logged via tmux hooks"
+  info "viewer: tmux-logger view $session"
+}
+
+cmd_stop() {
+  local session
+  session=$(resolve_session "${1:-}")
+  local logfile
+  logfile=$(log_file "$session")
+  local statefile
+  statefile=$(state_file "$session")
+
+  if [[ ! -f "$statefile" ]]; then
+    info "session '$session' is not currently being logged."
+    return 0
+  fi
+
+  # Detach pipe-pane from every pane in the session
+  local pane_count=0
+  while IFS= read -r pane_target; do
+    tmux pipe-pane -t "$pane_target"
+    pane_count=$((pane_count + 1))
+  done < <(list_panes "$session")
+
+  # Remove the hooks
+  tmux set-hook -u -t "$session" after-split-window 2>/dev/null || true
+  tmux set-hook -u -t "$session" after-new-window 2>/dev/null || true
+
+  # Write footer to log
+  {
+    echo ""
+    echo "════════════════════════════════════════════════════════════════"
+    echo "  tmux-logger: session '$session' — stopped $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "════════════════════════════════════════════════════════════════"
+    echo ""
+  } >> "$logfile"
+
+  # Remove state file
+  rm -f "$statefile"
+
+  info "logging stopped for session '$session' ($pane_count pane(s) detached)"
+  info "log file preserved at: $logfile"
+}
+
+cmd_view() {
+  local session
+  session=$(resolve_session "${1:-}")
+  local logfile
+  logfile=$(log_file "$session")
+
+  if [[ ! -f "$logfile" ]]; then
+    die "no log file found for session '$session' at $logfile"
+  fi
+
+  info "viewing log for session '$session' (Ctrl+C to stop)"
+  info "file: $logfile"
+  echo ""
+  tail -f "$logfile"
+}
+
+cmd_status() {
+  local found=false
+  if [[ -d "$STATE_DIR" ]]; then
+    for statefile in "$STATE_DIR"/*.active; do
+      [[ -f "$statefile" ]] || continue
+      found=true
+      local session_name
+      session_name=$(basename "$statefile" .active)
+      local raw_mode
+      raw_mode=$(cat "$statefile")
+      local logfile
+      logfile=$(log_file "$session_name")
+      local size="(file not found)"
+      if [[ -f "$logfile" ]]; then
+        size=$(du -h "$logfile" | cut -f1)
+      fi
+      local mode="clean"
+      [[ "$raw_mode" == "true" ]] && mode="raw (ANSI preserved)"
+
+      echo "  $session_name"
+      echo "    log:  $logfile ($size)"
+      echo "    mode: $mode"
+
+      # Check if session still exists in tmux
+      if tmux has-session -t "$session_name" 2>/dev/null; then
+        local pane_count
+        pane_count=$(list_panes "$session_name" | wc -l | tr -d ' ')
+        echo "    panes: $pane_count"
+      else
+        echo "    WARNING: tmux session no longer exists (stale state)"
+      fi
+      echo ""
+    done
+  fi
+
+  if [[ "$found" == false ]]; then
+    info "no sessions are currently being logged."
+  fi
+}
+
+cmd_list() {
+  local found=false
+  for logfile in "$LOG_DIR"/*.log; do
+    [[ -f "$logfile" ]] || continue
+    found=true
+    local name
+    name=$(basename "$logfile" .log)
+    local size
+    size=$(du -h "$logfile" | cut -f1)
+    local modified
+    modified=$(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$logfile" 2>/dev/null || stat -c '%y' "$logfile" 2>/dev/null | cut -d. -f1)
+
+    # Check if actively logging
+    local status_label="idle"
+    if [[ -f "$STATE_DIR/${name}.active" ]]; then
+      status_label="LOGGING"
+    fi
+
+    printf "  %-20s %8s  %s  [%s]\n" "$name" "$size" "$modified" "$status_label"
+  done
+
+  if [[ "$found" == false ]]; then
+    info "no log files found in $LOG_DIR"
+  fi
+}
+
+# ─── Main ───────────────────────────────────────────────────────────────────
+
+cmd="${1:-}"
+shift 2>/dev/null || true
+
+case "$cmd" in
+  start)  cmd_start "$@" ;;
+  stop)   cmd_stop "$@" ;;
+  view)   cmd_view "$@" ;;
+  status) cmd_status ;;
+  list)   cmd_list ;;
+  help|--help|-h) usage ;;
+  "")     usage ;;
+  *)      die "unknown command: $cmd. Run 'tmux-logger help' for usage." ;;
+esac
